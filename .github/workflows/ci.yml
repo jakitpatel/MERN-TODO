@@ -35,3 +35,15 @@ jobs:
         working-directory: client
       - run: npm run build
         working-directory: client
+      - name: Check desktop and mobile flows with Chrome and MongoDB
+        timeout-minutes: 3
+        run: |
+          export MONGODB_URI="mongodb://127.0.0.1:27017/browser_ci_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          node server.js &
+          api=$!
+          node client/node_modules/vite/bin/vite.js preview client &
+          preview=$!
+          trap 'kill "$api" "$preview" || true' EXIT
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:4000/todos >/dev/null
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:5173/ >/dev/null
+          CHROME_BIN="$(command -v google-chrome)" node client/browser-check.mjs

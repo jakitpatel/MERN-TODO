@@ -28,8 +28,8 @@ function App() {
           <Link to="/" className="navbar-brand">
             MERN-Stack Todo App
           </Link>
-          <div className="collapse navbar-collapse">
-            <ul className="navbar-nav me-auto">
+          <div className="navbar-collapse">
+            <ul className="navbar-nav flex-row gap-3 me-auto">
               <li className="navbar-item">
                 <Link to="/" className="nav-link">
                   Todos
