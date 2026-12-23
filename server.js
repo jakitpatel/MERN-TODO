@@ -1,69 +1,94 @@
 const express = require("express");
-const app = express();
-const bodyParser = require("body-parser");
 const cors = require("cors");
+const helmet = require("helmet");
 const mongoose = require("mongoose");
-const todoRoutes = express.Router();
-const PORT = 4000;
+const Todo = require("./todo.model");
 
-let Todo = require("./todo.model");
+function validateTodo(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const keys = ["todo_description", "todo_responsible", "todo_priority", "todo_completed"];
+  if (Object.keys(body).some(key => !keys.includes(key))) return null;
+  const { todo_description, todo_responsible, todo_priority, todo_completed } = body;
+  if (typeof todo_description !== "string" || !todo_description.trim() || todo_description.length > 500 ||
+      typeof todo_responsible !== "string" || todo_responsible.length > 120 ||
+      !["", "Low", "Medium", "High"].includes(todo_priority) ||
+      typeof todo_completed !== "boolean") return null;
+  return { todo_description: todo_description.trim(), todo_responsible: todo_responsible.trim(), todo_priority, todo_completed };
+}
 
-app.use(cors());
-app.use(bodyParser.json());
-
-mongoose.connect("mongodb://127.0.0.1:27017/todos", { useNewUrlParser: true });
-const connection = mongoose.connection;
-connection.once("open", function() {
-  console.log("MongoDB database connection established successfully");
-});
-
-todoRoutes.route("/").get(function(req, res) {
-  Todo.find(function(err, todos) {
-    if (err) {
-      console.log(err);
-    } else {
-      res.json(todos);
+function createApp({ model = Todo, origins = ["http://localhost:5173", "http://127.0.0.1:5173"] } = {}) {
+  const app = express();
+  app.disable("x-powered-by");
+  app.use(helmet());
+  // Prevent DNS rebinding against the loopback-only demo.
+  app.use((req, res, next) => {
+    if (!["localhost", "127.0.0.1", "[::1]", "::1"].includes(req.hostname)) {
+      return res.status(403).json({ error: "Host not allowed" });
     }
+    next();
   });
-});
-todoRoutes.route("/:id").get(function(req, res) {
-  let id = req.params.id;
-  Todo.findById(id, function(err, todo) {
+  app.use(cors({ origin: (origin, callback) => callback(null, !origin || origins.includes(origin)) }));
+  // Reject cross-origin browser mutations, including simple requests.
+  app.use((req, res, next) => {
+    if (req.get("origin") && !origins.includes(req.get("origin"))) {
+      return res.status(403).json({ error: "Origin not allowed" });
+    }
+    next();
+  });
+  app.use(express.json({ limit: "16kb", strict: true, inflate: false }));
+
+  const router = express.Router();
+  router.param("id", (req, res, next, id) => {
+    if (!/^[a-f0-9]{24}$/i.test(id)) return res.status(400).json({ error: "Invalid todo ID" });
+    next();
+  });
+  router.get("/", async (req, res) => res.json(await model.find({})));
+  router.get("/:id", async (req, res) => {
+    const todo = await model.findById(req.params.id);
+    if (!todo) return res.status(404).json({ error: "Todo not found" });
     res.json(todo);
   });
-});
-
-todoRoutes.route("/update/:id").post(function(req, res) {
-  Todo.findById(req.params.id, function(err, todo) {
-    if (!todo) res.status(404).send("data is not found");
-    else todo.todo_description = req.body.todo_description;
-    todo.todo_responsible = req.body.todo_responsible;
-    todo.todo_priority = req.body.todo_priority;
-    todo.todo_completed = req.body.todo_completed;
-    todo
-      .save()
-      .then(todo => {
-        res.json("Todo updated!");
-      })
-      .catch(err => {
-        res.status(400).send("Update not possible");
-      });
+  router.post("/add", async (req, res) => {
+    const data = validateTodo(req.body);
+    if (!data) return res.status(400).json({ error: "Invalid todo data" });
+    await model.create(data);
+    res.status(200).json({ todo: "todo added successfully" });
   });
-});
-todoRoutes.route("/add").post(function(req, res) {
-  let todo = new Todo(req.body);
-  todo
-    .save()
-    .then(todo => {
-      res.status(200).json({ todo: "todo added successfully" });
-    })
-    .catch(err => {
-      res.status(400).send("adding new todo failed");
-    });
-});
+  router.post("/update/:id", async (req, res) => {
+    const data = validateTodo(req.body);
+    if (!data) return res.status(400).json({ error: "Invalid todo data" });
+    const todo = await model.findById(req.params.id);
+    if (!todo) return res.status(404).json({ error: "Todo not found" });
+    Object.assign(todo, data);
+    await todo.save();
+    res.json("Todo updated!");
+  });
+  app.use("/todos", router);
+  app.use((req, res) => res.status(404).json({ error: "Not found" }));
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err.status === 413) return res.status(413).json({ error: "Request too large" });
+    if (err.status === 415) return res.status(415).json({ error: "Unsupported encoding" });
+    if (err.status === 400 || err.name === "ValidationError") return res.status(400).json({ error: "Invalid request" });
+    console.error("Request failed:", err.name);
+    res.status(500).json({ error: "Internal server error" });
+  });
+  return app;
+}
 
-app.use("/todos", todoRoutes);
+async function start() {
+  const host = process.env.HOST || "127.0.0.1";
+  if (!["localhost", "127.0.0.1", "::1"].includes(host)) {
+    throw new Error("This unauthenticated demo must bind to loopback. Add authentication before exposing it.");
+  }
+  const origins = (process.env.CORS_ORIGINS || "http://localhost:5173,http://127.0.0.1:5173").split(",").map(s => s.trim()).filter(Boolean);
+  await mongoose.connect(process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/todos", { serverSelectionTimeoutMS: 5000 });
+  const server = createApp({ origins }).listen(Number(process.env.PORT || 4000), host, () => console.log("Todo API listening on loopback"));
+  server.on("error", async () => { await mongoose.disconnect(); process.exitCode = 1; });
+}
 
-app.listen(PORT, function() {
-  console.log("Server is running on Port: " + PORT);
+if (require.main === module) start().catch(err => {
+  console.error("Server startup failed:", err.name);
+  process.exitCode = 1;
 });
+module.exports = { createApp, validateTodo };

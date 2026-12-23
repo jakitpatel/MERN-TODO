@@ -1,0 +1,49 @@
+name: Security and functional checks
+on:
+  pull_request:
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:8
+        ports:
+          - 27017:27017
+    env:
+      MONGODB_TEST_URI: mongodb://127.0.0.1:27017
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            client/package-lock.json
+      - run: npm ci
+      - run: npm audit --audit-level=high
+      - run: npm test
+      - run: npm ci
+        working-directory: client
+      - run: npm audit --audit-level=high
+        working-directory: client
+      - run: npm test
+        working-directory: client
+      - run: npm run build
+        working-directory: client
+      - name: Check desktop and mobile flows with Chrome and MongoDB
+        timeout-minutes: 3
+        run: |
+          export MONGODB_URI="mongodb://127.0.0.1:27017/browser_ci_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          node server.js &
+          api=$!
+          node client/node_modules/vite/bin/vite.js preview client &
+          preview=$!
+          trap 'kill "$api" "$preview" || true' EXIT
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:4000/todos >/dev/null
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:5173/ >/dev/null
+          CHROME_BIN="$(command -v google-chrome)" node client/browser-check.mjs
